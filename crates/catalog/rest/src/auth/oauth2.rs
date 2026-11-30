@@ -227,11 +227,13 @@ fn attach_bearer(req: &mut HttpRequest, token: &SensitiveString) -> Result<()> {
 }
 
 const MAX_REFRESH_WINDOW: Duration = Duration::from_secs(5 * 60);
+const REFRESH_RETRY_DELAY: Duration = Duration::from_secs(10);
 
-/// A cached bearer token and when to replace it.
+/// A cached bearer token, when to replace it, and when it expires.
 struct CachedToken {
     value: SensitiveString,
     refresh_at: Option<Instant>,
+    expires_at: Option<Instant>,
 }
 
 impl CachedToken {
@@ -239,25 +241,42 @@ impl CachedToken {
         Self {
             value: value.into(),
             refresh_at: None,
+            expires_at: None,
         }
     }
 
     /// Schedules the refresh a tenth of the token's lifetime, at most
     /// [`MAX_REFRESH_WINDOW`], before it expires, as Iceberg Java does.
     fn exchanged(response: TokenResponse, requested_at: Instant) -> Self {
-        let refresh_at = response.expires_in.and_then(|seconds| {
+        let expiry = response.expires_in.and_then(|seconds| {
             let lifetime = Duration::from_secs(seconds);
-            requested_at.checked_add(lifetime - (lifetime / 10).min(MAX_REFRESH_WINDOW))
+            let expires_at = requested_at.checked_add(lifetime)?;
+            Some((
+                expires_at - (lifetime / 10).min(MAX_REFRESH_WINDOW),
+                expires_at,
+            ))
         });
         Self {
             value: response.access_token.into(),
-            refresh_at,
+            refresh_at: expiry.map(|(refresh_at, _)| refresh_at),
+            expires_at: expiry.map(|(_, expires_at)| expires_at),
         }
     }
 
     fn needs_refresh(&self) -> bool {
         self.refresh_at
             .is_some_and(|refresh_at| Instant::now() >= refresh_at)
+    }
+
+    fn is_expired(&self) -> bool {
+        self.expires_at
+            .is_some_and(|expires_at| Instant::now() >= expires_at)
+    }
+
+    fn defer_refresh(&mut self) {
+        self.refresh_at = self
+            .expires_at
+            .map(|expires_at| expires_at.min(Instant::now() + REFRESH_RETRY_DELAY));
     }
 }
 
@@ -345,7 +364,16 @@ impl ClientCredentialsConfig {
             })?;
             Err(Error::from(e))
         }?;
-        Ok(CachedToken::exchanged(auth_res, requested_at))
+        let token = CachedToken::exchanged(auth_res, requested_at);
+        if token.is_expired() {
+            return Err(Error::new(
+                ErrorKind::DataInvalid,
+                "Token endpoint returned an expired token",
+            )
+            .with_context("operation", "auth")
+            .with_context("url", self.token_endpoint.clone()));
+        }
+        Ok(token)
     }
 }
 
@@ -353,17 +381,31 @@ impl ClientCredentialsConfig {
 impl AuthSession for OAuth2Session {
     /// Uses the cached token unless it is missing or due for a refresh, in
     /// which case the credential is exchanged for a new one that is cached.
-    /// Without a credential and without a token, no authentication is
-    /// attached.
+    /// If the exchange fails while the cached token is still valid, that
+    /// token is used and the exchange is retried after
+    /// [`REFRESH_RETRY_DELAY`]. Without a credential and without a token, no
+    /// authentication is attached.
     async fn authenticate(&self, req: &mut HttpRequest) -> Result<()> {
         // The lock is held across the exchange: waiters reuse a successful
-        // result, and retry themselves after a failure.
+        // result or the still-valid token, and retry themselves otherwise.
         let token = {
             let mut token = self.token.lock().await;
             if let TokenSource::ClientCredentials(config) = &self.token_source
                 && token.as_ref().is_none_or(CachedToken::needs_refresh)
             {
-                *token = Some(config.exchange_credential_for_token().await?);
+                match config.exchange_credential_for_token().await {
+                    Ok(new_token) => *token = Some(new_token),
+                    Err(err) => match token.as_mut().filter(|token| !token.is_expired()) {
+                        Some(cached) => {
+                            tracing::warn!(
+                                error = %err,
+                                "OAuth2 token refresh failed; using the cached token until it expires"
+                            );
+                            cached.defer_refresh();
+                        }
+                        None => return Err(err),
+                    },
+                }
             }
             token.as_ref().map(|token| token.value.clone())
         };
@@ -431,23 +473,53 @@ mod tests {
             .await
     }
 
-    async fn credential_session(server: &ServerGuard) -> Box<dyn AuthSession> {
-        OAuth2Manager::new(format!("{}/tokens", server.url()))
-            .with_credential(Some("client".to_string()), "secret".to_string())
+    async fn failing_token_mock(server: &mut ServerGuard) -> Mock {
+        server
+            .mock("POST", "/tokens")
+            .with_status(503)
+            .expect(1)
+            .create_async()
+            .await
+    }
+
+    async fn credential_session(
+        server: &ServerGuard,
+        cached: Option<CachedToken>,
+    ) -> Box<dyn AuthSession> {
+        let manager = OAuth2Manager::new(format!("{}/tokens", server.url()))
+            .with_credential(Some("client".to_string()), "secret".to_string());
+        *manager.token.lock().await = cached;
+        manager
             .init_session(&test_client(), &HashMap::new())
             .await
             .unwrap()
     }
 
-    async fn bearer(session: &dyn AuthSession) -> String {
+    fn cached_token(refresh_at: Instant, expires_at: Instant) -> CachedToken {
+        CachedToken {
+            value: "tok-cached".to_string().into(),
+            refresh_at: Some(refresh_at),
+            expires_at: Some(expires_at),
+        }
+    }
+
+    fn secs_ago(seconds: u64) -> Instant {
+        Instant::now() - Duration::from_secs(seconds)
+    }
+
+    fn secs_ahead(seconds: u64) -> Instant {
+        Instant::now() + Duration::from_secs(seconds)
+    }
+
+    async fn bearer(session: &dyn AuthSession) -> Result<String> {
         let mut req = HttpRequest::new(
             Client::new()
                 .get("https://rest.example.com/v1/namespaces")
                 .build()
                 .unwrap(),
         );
-        session.authenticate(&mut req).await.unwrap();
-        req.headers()["authorization"].to_str().unwrap().to_string()
+        session.authenticate(&mut req).await?;
+        Ok(req.headers()["authorization"].to_str().unwrap().to_string())
     }
 
     fn token_response(expires_in: Option<u64>) -> TokenResponse {
@@ -460,53 +532,83 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_expired_token_is_replaced_once() {
+    async fn test_token_due_for_refresh_is_replaced_once() {
         let mut server = Server::new_async().await;
-        let expired = token_mock(&mut server, "tok-1", Some(0)).await;
-        let session = credential_session(&server).await;
+        let mock = token_mock(&mut server, "tok-new", Some(3600)).await;
+        let session =
+            credential_session(&server, Some(cached_token(secs_ago(1), secs_ahead(60)))).await;
 
-        assert_eq!(bearer(session.as_ref()).await, "Bearer tok-1");
-        expired.assert_async().await;
-        expired.remove_async().await;
+        assert_eq!(bearer(session.as_ref()).await.unwrap(), "Bearer tok-new");
+        assert_eq!(bearer(session.as_ref()).await.unwrap(), "Bearer tok-new");
+        mock.assert_async().await;
+    }
 
-        let fresh = token_mock(&mut server, "tok-2", Some(3600)).await;
-        assert_eq!(bearer(session.as_ref()).await, "Bearer tok-2");
-        assert_eq!(bearer(session.as_ref()).await, "Bearer tok-2");
-        fresh.assert_async().await;
+    #[tokio::test]
+    async fn test_failed_refresh_falls_back_to_the_valid_token_and_defers() {
+        let mut server = Server::new_async().await;
+        let mock = failing_token_mock(&mut server).await;
+        let session =
+            credential_session(&server, Some(cached_token(secs_ago(1), secs_ahead(290)))).await;
+
+        assert_eq!(bearer(session.as_ref()).await.unwrap(), "Bearer tok-cached");
+        assert_eq!(bearer(session.as_ref()).await.unwrap(), "Bearer tok-cached");
+        mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_failed_refresh_of_an_expired_token_fails() {
+        let mut server = Server::new_async().await;
+        let mock = failing_token_mock(&mut server).await;
+        let session =
+            credential_session(&server, Some(cached_token(secs_ago(2), secs_ago(1)))).await;
+
+        let err = bearer(session.as_ref()).await.unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::Unexpected);
+        mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_expired_replacement_is_not_sent() {
+        let mut server = Server::new_async().await;
+        let mock = token_mock(&mut server, "tok-new", Some(0)).await;
+        let session = credential_session(&server, None).await;
+
+        let err = bearer(session.as_ref()).await.unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        assert_eq!(err.message(), "Token endpoint returned an expired token");
+        mock.assert_async().await;
     }
 
     #[tokio::test]
     async fn test_token_without_expiry_is_reused() {
         let mut server = Server::new_async().await;
         let mock = token_mock(&mut server, "tok-1", None).await;
-        let session = credential_session(&server).await;
+        let session = credential_session(&server, None).await;
 
-        assert_eq!(bearer(session.as_ref()).await, "Bearer tok-1");
-        assert_eq!(bearer(session.as_ref()).await, "Bearer tok-1");
+        assert_eq!(bearer(session.as_ref()).await.unwrap(), "Bearer tok-1");
+        assert_eq!(bearer(session.as_ref()).await.unwrap(), "Bearer tok-1");
         mock.assert_async().await;
     }
 
     #[test]
     fn test_refresh_is_scheduled_ahead_of_expiry() {
         let requested_at = Instant::now();
-        let refresh_at = |expires_in| {
-            CachedToken::exchanged(token_response(Some(expires_in)), requested_at).refresh_at
+        let schedule = |expires_in| {
+            let token = CachedToken::exchanged(token_response(Some(expires_in)), requested_at);
+            (token.refresh_at, token.expires_at)
         };
+        let at = |seconds| Some(requested_at + Duration::from_secs(seconds));
 
-        assert_eq!(
-            refresh_at(100),
-            Some(requested_at + Duration::from_secs(90))
-        );
-        assert_eq!(
-            refresh_at(3600 * 24),
-            Some(requested_at + Duration::from_secs(3600 * 24 - 5 * 60))
-        );
+        assert_eq!(schedule(100), (at(90), at(100)));
+        assert_eq!(schedule(3600 * 24), (at(3600 * 24 - 5 * 60), at(3600 * 24)));
     }
 
     #[test]
     fn test_unrepresentable_expiry_never_refreshes() {
         let token = CachedToken::exchanged(token_response(Some(u64::MAX)), Instant::now());
 
-        assert_eq!(token.refresh_at, None);
+        assert_eq!((token.refresh_at, token.expires_at), (None, None));
     }
 }
