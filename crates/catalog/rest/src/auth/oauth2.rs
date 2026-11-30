@@ -18,6 +18,7 @@
 use std::collections::HashMap;
 use std::fmt::{Debug, Formatter};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use http::StatusCode;
@@ -46,10 +47,12 @@ struct OAuth2Params {
 /// Iceberg REST catalogs.
 ///
 /// A configured `token` is used directly; otherwise `credential` is exchanged
-/// for a token at the token endpoint and cached. The cached token is shared
-/// across sessions so it survives the config handshake.
+/// for a token at the token endpoint and cached. An exchanged token is
+/// refreshed shortly before it expires (`expires_in`); one without
+/// `expires_in` is kept. The cached token is shared across sessions so it
+/// survives the config handshake.
 pub struct OAuth2Manager {
-    token: Arc<Mutex<Option<SensitiveString>>>,
+    token: Arc<Mutex<Option<CachedToken>>>,
     init_params: OAuth2Params,
     /// True when the token endpoint was derived from the catalog URI (not
     /// explicitly configured): it is then recomputed from the merged URI in
@@ -81,7 +84,7 @@ impl OAuth2Manager {
 
     /// Sets a bearer token used directly (takes precedence over `credential`).
     pub fn with_token(mut self, token: impl Into<String>) -> Self {
-        self.token = Arc::new(Mutex::new(Some(SensitiveString::from(token.into()))));
+        self.token = Arc::new(Mutex::new(Some(CachedToken::configured(token.into()))));
         self
     }
 
@@ -107,7 +110,7 @@ impl OAuth2Manager {
 
     pub(crate) fn from_config(cfg: &RestCatalogConfig) -> Result<Self> {
         Ok(Self {
-            token: Arc::new(Mutex::new(cfg.token().map(SensitiveString::from))),
+            token: Arc::new(Mutex::new(cfg.token().map(CachedToken::configured))),
             init_params: OAuth2Params {
                 extra_headers: cfg.extra_headers()?,
                 token_endpoint: cfg.get_token_endpoint(),
@@ -158,7 +161,7 @@ impl OAuth2Manager {
     ) -> Result<OAuth2Session> {
         // The properties may carry a new token (or restate the user's).
         if let Some(token) = props.get("token") {
-            *self.token.lock().await = Some(SensitiveString::from(token.clone()));
+            *self.token.lock().await = Some(CachedToken::configured(token.clone()));
         }
 
         let mut extra_headers = self.init_params.extra_headers.clone();
@@ -223,16 +226,49 @@ fn attach_bearer(req: &mut HttpRequest, token: &SensitiveString) -> Result<()> {
     Ok(())
 }
 
+const MAX_REFRESH_WINDOW: Duration = Duration::from_secs(5 * 60);
+
+/// A cached bearer token and when to replace it.
+struct CachedToken {
+    value: SensitiveString,
+    refresh_at: Option<Instant>,
+}
+
+impl CachedToken {
+    fn configured(value: impl Into<SensitiveString>) -> Self {
+        Self {
+            value: value.into(),
+            refresh_at: None,
+        }
+    }
+
+    /// Schedules the refresh a tenth of the token's lifetime, at most
+    /// [`MAX_REFRESH_WINDOW`], before it expires, as Iceberg Java does.
+    fn exchanged(response: TokenResponse, requested_at: Instant) -> Self {
+        let refresh_at = response.expires_in.and_then(|seconds| {
+            let lifetime = Duration::from_secs(seconds);
+            requested_at.checked_add(lifetime - (lifetime / 10).min(MAX_REFRESH_WINDOW))
+        });
+        Self {
+            value: response.access_token.into(),
+            refresh_at,
+        }
+    }
+
+    fn needs_refresh(&self) -> bool {
+        self.refresh_at
+            .is_some_and(|refresh_at| Instant::now() >= refresh_at)
+    }
+}
+
 /// [`AuthSession`] attaching an OAuth2 bearer token.
 ///
 /// The token is a configured one (which replaces whatever the cell holds), a
 /// token cached by an earlier session (the cell is shared with the owning
 /// [`OAuth2Manager`]), or — with [`TokenSource::ClientCredentials`] — one
-/// exchanged for the credential on demand.
-///
-/// # TODO: Support automatic token refreshing.
+/// exchanged for the credential on demand and again shortly before it expires.
 struct OAuth2Session {
-    token: Arc<Mutex<Option<SensitiveString>>>,
+    token: Arc<Mutex<Option<CachedToken>>>,
     token_source: TokenSource,
 }
 
@@ -264,7 +300,8 @@ impl Debug for OAuth2Session {
 }
 
 impl ClientCredentialsConfig {
-    async fn exchange_credential_for_token(&self) -> Result<String> {
+    async fn exchange_credential_for_token(&self) -> Result<CachedToken> {
+        let requested_at = Instant::now();
         let (client_id, client_secret) = &self.credential;
 
         let mut params = HashMap::with_capacity(4);
@@ -308,30 +345,27 @@ impl ClientCredentialsConfig {
             })?;
             Err(Error::from(e))
         }?;
-        Ok(auth_res.access_token)
+        Ok(CachedToken::exchanged(auth_res, requested_at))
     }
 }
 
 #[async_trait]
 impl AuthSession for OAuth2Session {
-    /// Uses the cached token when present; otherwise exchanges the credential
-    /// for one, caches it, then uses it. Without a credential and without a
-    /// token, no authentication is attached.
+    /// Uses the cached token unless it is missing or due for a refresh, in
+    /// which case the credential is exchanged for a new one that is cached.
+    /// Without a credential and without a token, no authentication is
+    /// attached.
     async fn authenticate(&self, req: &mut HttpRequest) -> Result<()> {
         // The lock is held across the exchange: waiters reuse a successful
         // result, and retry themselves after a failure.
         let token = {
             let mut token = self.token.lock().await;
-            match (&*token, &self.token_source) {
-                (Some(token), _) => Some(token.clone()),
-                (None, TokenSource::StaticToken) => None,
-                (None, TokenSource::ClientCredentials(config)) => {
-                    let new_token =
-                        SensitiveString::from(config.exchange_credential_for_token().await?);
-                    *token = Some(new_token.clone());
-                    Some(new_token)
-                }
+            if let TokenSource::ClientCredentials(config) = &self.token_source
+                && token.as_ref().is_none_or(CachedToken::needs_refresh)
+            {
+                *token = Some(config.exchange_credential_for_token().await?);
             }
+            token.as_ref().map(|token| token.value.clone())
         };
 
         match token {
@@ -345,6 +379,7 @@ impl AuthSession for OAuth2Session {
 mod tests {
     use std::collections::HashMap;
 
+    use mockito::{Mock, Server, ServerGuard};
     use reqwest::Client;
 
     use super::*;
@@ -379,5 +414,99 @@ mod tests {
             req.headers().get("authorization").unwrap(),
             "Bearer tok-static"
         );
+    }
+
+    async fn token_mock(server: &mut ServerGuard, token: &str, expires_in: Option<u64>) -> Mock {
+        let expires_in = expires_in.map_or(String::new(), |seconds| {
+            format!(r#", "expires_in": {seconds}"#)
+        });
+        server
+            .mock("POST", "/tokens")
+            .with_status(200)
+            .with_body(format!(
+                r#"{{"access_token": "{token}", "token_type": "Bearer"{expires_in}}}"#
+            ))
+            .expect(1)
+            .create_async()
+            .await
+    }
+
+    async fn credential_session(server: &ServerGuard) -> Box<dyn AuthSession> {
+        OAuth2Manager::new(format!("{}/tokens", server.url()))
+            .with_credential(Some("client".to_string()), "secret".to_string())
+            .init_session(&test_client(), &HashMap::new())
+            .await
+            .unwrap()
+    }
+
+    async fn bearer(session: &dyn AuthSession) -> String {
+        let mut req = HttpRequest::new(
+            Client::new()
+                .get("https://rest.example.com/v1/namespaces")
+                .build()
+                .unwrap(),
+        );
+        session.authenticate(&mut req).await.unwrap();
+        req.headers()["authorization"].to_str().unwrap().to_string()
+    }
+
+    fn token_response(expires_in: Option<u64>) -> TokenResponse {
+        TokenResponse {
+            access_token: "tok".to_string(),
+            token_type: "Bearer".to_string(),
+            expires_in,
+            issued_token_type: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_expired_token_is_replaced_once() {
+        let mut server = Server::new_async().await;
+        let expired = token_mock(&mut server, "tok-1", Some(0)).await;
+        let session = credential_session(&server).await;
+
+        assert_eq!(bearer(session.as_ref()).await, "Bearer tok-1");
+        expired.assert_async().await;
+        expired.remove_async().await;
+
+        let fresh = token_mock(&mut server, "tok-2", Some(3600)).await;
+        assert_eq!(bearer(session.as_ref()).await, "Bearer tok-2");
+        assert_eq!(bearer(session.as_ref()).await, "Bearer tok-2");
+        fresh.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_token_without_expiry_is_reused() {
+        let mut server = Server::new_async().await;
+        let mock = token_mock(&mut server, "tok-1", None).await;
+        let session = credential_session(&server).await;
+
+        assert_eq!(bearer(session.as_ref()).await, "Bearer tok-1");
+        assert_eq!(bearer(session.as_ref()).await, "Bearer tok-1");
+        mock.assert_async().await;
+    }
+
+    #[test]
+    fn test_refresh_is_scheduled_ahead_of_expiry() {
+        let requested_at = Instant::now();
+        let refresh_at = |expires_in| {
+            CachedToken::exchanged(token_response(Some(expires_in)), requested_at).refresh_at
+        };
+
+        assert_eq!(
+            refresh_at(100),
+            Some(requested_at + Duration::from_secs(90))
+        );
+        assert_eq!(
+            refresh_at(3600 * 24),
+            Some(requested_at + Duration::from_secs(3600 * 24 - 5 * 60))
+        );
+    }
+
+    #[test]
+    fn test_unrepresentable_expiry_never_refreshes() {
+        let token = CachedToken::exchanged(token_response(Some(u64::MAX)), Instant::now());
+
+        assert_eq!(token.refresh_at, None);
     }
 }
