@@ -776,7 +776,8 @@ mod tests {
 
     use super::*;
     use crate::ErrorKind;
-    use crate::spec::{NestedField, PrimitiveLiteral, StructType};
+    use crate::expr::{Bind, BoundPredicate};
+    use crate::spec::{NestedField, PrimitiveLiteral, SchemaRef, StructType};
 
     /// Reads `json` and checks that it writes back unchanged.
     fn assert_writes_back(json: JsonValue) {
@@ -1145,6 +1146,132 @@ mod tests {
     fn assert_parse_error(json: JsonValue) {
         let err = parse(json.clone()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::DataInvalid, "{json}: {err}");
+    }
+
+    fn parse_and_bind(json: JsonValue) -> Result<BoundPredicate> {
+        let schema: SchemaRef = test_schema().into();
+        Predicate::try_from_json(json, &schema, true)?.bind(schema, true)
+    }
+
+    fn assert_binds_to_or_rejects(json: JsonValue, expected: Predicate) {
+        match parse_and_bind(json) {
+            Ok(actual) => assert_eq!(actual, expected.bind(test_schema().into(), true).unwrap()),
+            Err(error) => assert!(
+                matches!(
+                    error.kind(),
+                    ErrorKind::DataInvalid | ErrorKind::FeatureUnsupported
+                ),
+                "{error}"
+            ),
+        }
+    }
+
+    #[test]
+    fn test_regression_timestamp_comparison_preserves_literal_units() {
+        assert_binds_to_or_rejects(
+            eq(
+                "timestamp",
+                json!({
+                    "type": "literal",
+                    "data-type": "timestamp_ns",
+                    "value": "1970-01-01T00:00:01.000000000",
+                }),
+            ),
+            Reference::new("timestamp").equal_to(Datum::timestamp_micros(1_000_000)),
+        );
+    }
+
+    #[test]
+    fn test_regression_timestamp_set_preserves_literal_units() {
+        assert_binds_to_or_rejects(
+            json!({
+                "type": "in",
+                "child": reference("timestamp"),
+                "values": {
+                    "type": "literals",
+                    "data-type": "timestamp_ns",
+                    "values": ["1970-01-01T00:00:01.000000000", "1970-01-01T00:00:02.000000000"],
+                },
+            }),
+            Reference::new("timestamp").is_in([
+                Datum::timestamp_micros(1_000_000),
+                Datum::timestamp_micros(2_000_000),
+            ]),
+        );
+    }
+
+    #[test]
+    fn test_regression_rejects_decimal_literal_with_mismatched_scale() {
+        parse_and_bind(eq(
+            "decimal",
+            json!({"type": "literal", "data-type": "decimal(9, 2)", "value": "14.205"}),
+        ))
+        .unwrap_err();
+    }
+
+    #[test]
+    fn test_regression_rejects_starts_with_on_date() {
+        parse_and_bind(json!({
+            "type": "starts-with", "left": reference("date"), "right": "2007-12-03",
+        }))
+        .unwrap_err();
+    }
+
+    #[test]
+    fn test_regression_rejects_not_starts_with_on_date() {
+        parse_and_bind(json!({
+            "type": "not-starts-with", "left": reference("date"), "right": "2007-12-03",
+        }))
+        .unwrap_err();
+    }
+
+    #[test]
+    fn test_regression_round_trips_typed_list_argument() {
+        assert_writes_back(json!({
+            "type": "is-null",
+            "child": {
+                "type": "apply",
+                "function": "first_or_null",
+                "arguments": [{
+                    "type": "literal",
+                    "value": [1, 2],
+                    "data-type": {
+                        "type": "list", "element-id": 1, "element": "int", "element-required": true,
+                    },
+                }],
+            },
+        }));
+    }
+
+    #[test]
+    fn test_regression_round_trips_typed_map_literal() {
+        assert_writes_back(json!({
+            "type": "is-null",
+            "child": {
+                "type": "literal",
+                "value": {"keys": ["a"], "values": [1]},
+                "data-type": {
+                    "type": "map",
+                    "key-id": 1, "key": "string",
+                    "value-id": 2, "value": "int", "value-required": true,
+                },
+            },
+        }));
+    }
+
+    #[test]
+    fn test_regression_round_trips_typed_struct_literal() {
+        assert_writes_back(json!({
+            "type": "is-null",
+            "child": {
+                "type": "literal",
+                "value": {"1": 7},
+                "data-type": {
+                    "type": "struct",
+                    "fields": [{"id": 1, "name": "count", "type": "int", "required": true}],
+                },
+            },
+        }));
     }
 
     #[test]
