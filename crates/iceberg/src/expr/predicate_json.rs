@@ -598,8 +598,8 @@ impl Predicate {
     /// in the spec form or the deprecated term-based form.
     ///
     /// Literals are typed from the field they're compared with, or from their `data-type`. ID
-    /// references resolve to field names through `schema`, and `case_sensitive` applies to name
-    /// lookups as in [`Bind::bind`](crate::expr::Bind::bind).
+    /// references retain their field IDs for binding across column renames, and `case_sensitive`
+    /// applies to name lookups as in [`Bind::bind`](crate::expr::Bind::bind).
     ///
     /// # Errors
     ///
@@ -711,10 +711,10 @@ fn resolve(
     schema: &Schema,
     case_sensitive: bool,
 ) -> Result<(Reference, &Type)> {
-    let (name, field) = match expression {
+    let (reference, field) = match expression {
         ExpressionJson::Reference(ReferenceJson::Id(id)) => {
             match (schema.name_by_field_id(id), schema.field_by_id(id)) {
-                (Some(name), Some(field)) => (name.to_string(), field),
+                (Some(name), Some(field)) => (Reference::new(name).with_field_id(id), field),
                 _ => return Err(invalid_data!("Field ID {id} not found in schema")),
             }
         }
@@ -725,7 +725,7 @@ fn resolve(
                 schema.field_by_name_case_insensitive_checked(&name)?
             };
             let field = field.ok_or_else(|| invalid_data!("Field {name} not found in schema"))?;
-            (name, field)
+            (Reference::new(name), field)
         }
         other => {
             return Err(invalid_data!(
@@ -734,7 +734,7 @@ fn resolve(
             ));
         }
     };
-    Ok((Reference::new(name), &field.field_type))
+    Ok((reference, &field.field_type))
 }
 
 /// Types a literal from its `data-type`, or from `field_type` if it has none.
@@ -770,12 +770,14 @@ fn datum(value: JsonValue, data_type: &Type) -> Result<Datum> {
 #[cfg(test)]
 mod tests {
     use std::str::FromStr;
+    use std::sync::Arc;
 
     use serde_json::json;
     use uuid::Uuid;
 
     use super::*;
     use crate::ErrorKind;
+    use crate::expr::Bind;
     use crate::spec::{NestedField, PrimitiveLiteral, StructType};
 
     /// Reads `json` and checks that it writes back unchanged.
@@ -1373,17 +1375,93 @@ mod tests {
         assert_eq!(
             parse(json!({"type": "eq", "left": {"type": "reference", "id": 18}, "right": 1}))
                 .unwrap(),
-            expected
+            Reference::new("s.a")
+                .with_field_id(18)
+                .equal_to(Datum::int(1))
         );
         assert_eq!(
             parse(json!({"type": "is-null", "child": {"type": "reference", "id": 2}})).unwrap(),
-            Reference::new("int").is_null()
+            Reference::new("int").with_field_id(2).is_null()
         );
         assert_eq!(
             parse(json!({"type": "eq", "term": {"type": "reference", "term": "int"}, "value": 1}))
                 .unwrap(),
             Reference::new("int").equal_to(Datum::int(1))
         );
+    }
+
+    #[test]
+    fn test_try_from_json_id_references_survive_nested_rename() {
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::optional(
+                        20,
+                        "s",
+                        StructType::new(vec![primitive(21, "a", PrimitiveType::Int).into()]),
+                    )
+                    .into(),
+                    NestedField::optional(
+                        17,
+                        "renamed",
+                        StructType::new(vec![primitive(18, "b", PrimitiveType::Int).into()]),
+                    )
+                    .into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let id = json!({"type": "reference", "id": 18});
+        let column = || Reference::new("renamed.b");
+        for (json, expected) in [
+            (json!({"type": "is-null", "child": id}), column().is_null()),
+            (
+                json!({"type": "eq", "left": id, "right": 1}),
+                column().equal_to(Datum::int(1)),
+            ),
+            (
+                json!({"type": "in", "child": id, "values": [1, 2]}),
+                column().is_in([Datum::int(1), Datum::int(2)]),
+            ),
+        ] {
+            let predicate = parse(json).unwrap();
+            let predicate: Predicate =
+                serde_json::from_value(serde_json::to_value(predicate).unwrap()).unwrap();
+            for case_sensitive in [true, false] {
+                assert_eq!(
+                    predicate.bind(schema.clone(), case_sensitive).unwrap(),
+                    expected.bind(schema.clone(), case_sensitive).unwrap()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_try_from_json_id_reference_does_not_bind_reused_name() {
+        let predicate = parse(json!({
+            "type": "eq", "left": {"type": "reference", "id": 2}, "right": 1
+        }))
+        .unwrap();
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![primitive(20, "int", PrimitiveType::Int).into()])
+                .build()
+                .unwrap(),
+        );
+        let error = predicate.bind(schema, true).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::DataInvalid);
+        assert_eq!(error.message(), "Field ID 2 not found in schema");
+    }
+
+    #[test]
+    fn test_try_from_json_id_reference_requires_accessor() {
+        let predicate = parse(json!({
+            "type": "is-null", "child": {"type": "reference", "id": 17}
+        }))
+        .unwrap();
+        let error = predicate.bind(Arc::new(test_schema()), true).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::DataInvalid);
+        assert_eq!(error.message(), "Accessor for Field s not found");
     }
 
     #[test]

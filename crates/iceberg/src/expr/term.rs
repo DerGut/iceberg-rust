@@ -37,12 +37,28 @@ pub type Term = Reference;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Reference {
     name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    field_id: Option<i32>,
 }
 
 impl Reference {
     /// Create a new unbound reference.
     pub fn new(name: impl Into<String>) -> Self {
-        Self { name: name.into() }
+        Self {
+            name: name.into(),
+            field_id: None,
+        }
+    }
+
+    /// Sets the field ID used to bind this reference, regardless of its name or case sensitivity.
+    pub fn with_field_id(mut self, field_id: i32) -> Self {
+        self.field_id = Some(field_id);
+        self
+    }
+
+    /// Returns the field ID used to bind this reference, if present.
+    pub fn field_id(&self) -> Option<i32> {
+        self.field_id
     }
 
     /// Return the name of this reference.
@@ -310,10 +326,21 @@ impl Bind for Reference {
     type Bound = BoundReference;
 
     fn bind(&self, schema: SchemaRef, case_sensitive: bool) -> crate::Result<Self::Bound> {
-        let field = if case_sensitive {
-            schema.field_by_name(&self.name)
+        let (name, field) = if let Some(field_id) = self.field_id {
+            match (
+                schema.name_by_field_id(field_id),
+                schema.field_by_id(field_id),
+            ) {
+                (Some(name), Some(field)) => (name, Some(field)),
+                _ => return Err(invalid_data!("Field ID {field_id} not found in schema")),
+            }
         } else {
-            schema.field_by_name_case_insensitive_checked(&self.name)?
+            let field = if case_sensitive {
+                schema.field_by_name(&self.name)
+            } else {
+                schema.field_by_name_case_insensitive_checked(&self.name)?
+            };
+            (self.name.as_str(), field)
         };
 
         let field =
@@ -323,11 +350,7 @@ impl Bind for Reference {
             .accessor_by_field_id(field.id)
             .ok_or_else(|| invalid_data!("Accessor for Field {} not found", self.name))?;
 
-        Ok(BoundReference::new(
-            self.name.clone(),
-            field.clone(),
-            accessor.clone(),
-        ))
+        Ok(BoundReference::new(name, field.clone(), accessor.clone()))
     }
 }
 
@@ -429,6 +452,50 @@ mod tests {
     }
 
     #[test]
+    fn test_bind_reference_by_id() {
+        let schema = table_schema_simple();
+        let expected = Reference::new("bar").bind(schema.clone(), true).unwrap();
+        for case_sensitive in [true, false] {
+            let reference = Reference::new("foo")
+                .with_field_id(2)
+                .bind(schema.clone(), case_sensitive)
+                .unwrap();
+            assert_eq!(reference, expected);
+        }
+    }
+
+    #[test]
+    fn test_bind_reference_missing_id() {
+        for case_sensitive in [true, false] {
+            let error = Reference::new("bar")
+                .with_field_id(99)
+                .bind(table_schema_simple(), case_sensitive)
+                .unwrap_err();
+            assert_eq!(error.kind(), crate::ErrorKind::DataInvalid);
+            assert_eq!(error.message(), "Field ID 99 not found in schema");
+        }
+    }
+
+    #[test]
+    fn test_reference_serde() {
+        for (reference, expected) in [
+            (Reference::new("bar"), serde_json::json!({"name": "bar"})),
+            (
+                Reference::new("bar").with_field_id(2),
+                serde_json::json!({"name": "bar", "field_id": 2}),
+            ),
+        ] {
+            assert_eq!(serde_json::to_value(&reference).unwrap(), expected);
+            assert_eq!(
+                serde_json::from_value::<Reference>(expected).unwrap(),
+                reference
+            );
+        }
+        assert_eq!(Reference::new("bar").field_id(), None);
+        assert_eq!(Reference::new("bar").with_field_id(2).field_id(), Some(2));
+    }
+
+    #[test]
     fn test_bind_reference_case_insensitive_ambiguous() {
         let schema = Arc::new(
             Schema::builder()
@@ -440,9 +507,18 @@ mod tests {
                 .unwrap(),
         );
 
-        let error = Reference::new("Id").bind(schema, false).unwrap_err();
+        let error = Reference::new("Id")
+            .bind(schema.clone(), false)
+            .unwrap_err();
         assert_eq!(error.kind(), crate::ErrorKind::DataInvalid);
         assert!(error.message().contains("case-insensitively"), "{error}");
+        assert_eq!(
+            Reference::new("Id")
+                .with_field_id(2)
+                .bind(schema.clone(), false)
+                .unwrap(),
+            Reference::new("ID").bind(schema, true).unwrap()
+        );
     }
 
     #[test]
